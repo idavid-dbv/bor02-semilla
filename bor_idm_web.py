@@ -16,6 +16,8 @@ from functools import wraps
 import jwt
 import json
 from pathlib import Path
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", os.getenv("FLASK_SECRET_KEY", "cambiar_esta_llave_en_prod_2026"))
@@ -249,6 +251,61 @@ def _generar_consecutivo_prefijo(tabla_fqn: str, prefijo: str, ancho_total: int 
             siguiente = int(sufijo_num) + 1
 
     return f"{prefijo}{str(siguiente).zfill(longitud_num)}"
+
+def _obtener_cliente_s3():
+    region = (os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1").strip()
+    aws_access_key = (os.getenv("AWS_ACCESS_KEY_ID") or "").strip()
+    aws_secret_key = (os.getenv("AWS_SECRET_ACCESS_KEY") or "").strip()
+
+    kwargs = {"region_name": region}
+    if aws_access_key and aws_secret_key:
+        kwargs["aws_access_key_id"] = aws_access_key
+        kwargs["aws_secret_access_key"] = aws_secret_key
+
+    return boto3.client("s3", **kwargs)
+
+def subir_foto_especialista_s3(esp_id: str, foto_file) -> str:
+    """
+    Sube `<esp_id>.jpg` al bucket S3 configurado (`S3_BUCKET_NAME`) bajo el prefijo
+    indicado (`especialistas/<esp_id>.jpg`) y devuelve la URL pública del objeto.
+    """
+    bucket = (
+        os.getenv("S3_BUCKET_NAME")
+        or os.getenv("S3_ESPECIALISTAS_BUCKET")
+        or ""
+    ).strip()
+    if not bucket:
+        raise RuntimeError("No está configurada la variable S3_BUCKET_NAME en el entorno.")
+
+    prefijo = (os.getenv("S3_ESPECIALISTAS_PREFIX") or "especialistas").strip("/")
+    nombre_limpio = Path(str(esp_id)).name
+    key = f"{prefijo}/{nombre_limpio}.jpg" if prefijo else f"{nombre_limpio}.jpg"
+
+    if hasattr(foto_file, "stream") and hasattr(foto_file.stream, "seek"):
+        foto_file.stream.seek(0)
+        cuerpo = foto_file.stream
+    elif hasattr(foto_file, "seek"):
+        foto_file.seek(0)
+        cuerpo = foto_file
+    else:
+        cuerpo = foto_file
+
+    s3 = _obtener_cliente_s3()
+    try:
+        s3.upload_fileobj(
+            cuerpo,
+            bucket,
+            key,
+            ExtraArgs={
+                "ContentType": "image/jpeg",
+                "CacheControl": "public, max-age=300",
+            },
+        )
+    except (BotoCoreError, ClientError) as exc:
+        raise RuntimeError(f"Error al subir la foto a S3 ({bucket}/{key}): {exc}") from exc
+
+    region = (os.getenv("AWS_REGION") or s3.meta.region_name or "us-east-1").strip()
+    return f"https://{bucket}.s3.{region}.amazonaws.com/{key}"
 
 def _resolver_carpeta_fotos_especialistas() -> Path:
     """
@@ -3693,18 +3750,17 @@ def backoffice_servicios():
 
 
 @app.route("/api/admin/backoffice/especialistas", methods=["POST"])
-@admin_required(allowed_roles=["admin","superadmin"])
+@admin_required(allowed_roles=["admin", "superadmin"])
 def backoffice_create_especialista():
     data, foto_file, parse_err = _extraer_datos_y_foto()
     if parse_err:
         return jsonify({"error": parse_err}), 400
-    
+
     print("Data Received:")
     print(data)
 
     esp_name = (data.get("esp_name") or "").strip()
     esp_ap_pat = (data.get("esp_ap_pat") or "").strip()
-    esp_ap_mat = (data.get("esp_ap_mat") or "").strip()
     esp_ap_mat = (data.get("esp_ap_mat") or "").strip()
     esp_activo = bool(data.get("esp_activo", True))
 
@@ -3750,9 +3806,9 @@ def backoffice_create_especialista():
         db.session.execute(
             text("""
                 INSERT INTO idm_tc.idm_especialista_tc
-                    (id, esp_name, esp_ap_pat, esp_ap_mat, esp_activo,esp_dt_ini,esp_dt_fin)
+                    (id, esp_name, esp_ap_pat, esp_ap_mat, esp_activo, esp_dt_ini, esp_dt_fin)
                 VALUES
-                    (:id, :esp_name, :esp_ap_pat, :esp_ap_mat, :esp_activo,CURRENT_DATE, '2099-12-12 23:59:59')
+                    (:id, :esp_name, :esp_ap_pat, :esp_ap_mat, :esp_activo, CURRENT_DATE, '2099-12-12 23:59:59')
             """),
             {
                 "id": esp_id,
@@ -3838,63 +3894,63 @@ def backoffice_create_especialista():
                         "dt_graduate": dt_grad,
                     },
                 )
-        #Agrega registro de servicios-especialista para crear servicios.
+
+        # Servicios - especialista
         for item in ser_items:
             ser_id = item
-
             db.session.execute(
                 text("""
-                    WITH lastid as (
-                    select max(id) as lid from idm_tr.idm_ser_esp_tr
+                    WITH lastid AS (
+                        SELECT COALESCE(MAX(id), 0) AS lid FROM idm_tr.idm_ser_esp_tr
                     )
                     INSERT INTO idm_tr.idm_ser_esp_tr
-                        (id,id_esp, id_ser)
+                        (id, id_esp, id_ser)
                     VALUES
-                        ((select lastid.lid+1 from lastid), :id_esp, :ser_id)
-                    """),
+                        ((SELECT lastid.lid + 1 FROM lastid), :id_esp, :ser_id)
+                """),
                 {
                     "id_esp": esp_id,
-                    "ser_id": ser_id
-                    },
-                )
+                    "ser_id": ser_id,
+                },
+            )
 
+        # Sucursales - especialista
         for item in suc_items:
             suc_id = item
-
             db.session.execute(
                 text("""
-                    WITH lastid as (
-                    select max(id) as lid from idm_tr.idm_esp_suc_tr
+                    WITH lastid AS (
+                        SELECT COALESCE(MAX(id), 0) AS lid FROM idm_tr.idm_esp_suc_tr
                     )
                     INSERT INTO idm_tr.idm_esp_suc_tr
-                        (id,id_esp, id_suc)
+                        (id, id_esp, id_suc)
                     VALUES
-                        ((select lastid.lid+1 from lastid), :id_esp, :suc_id)
-                    """),
+                        ((SELECT lastid.lid + 1 FROM lastid), :id_esp, :suc_id)
+                """),
                 {
                     "id_esp": esp_id,
-                    "suc_id": suc_id
-                    },
-                )
+                    "suc_id": suc_id,
+                },
+            )
 
+        # Lenguas - especialista
         for item in len_items:
             len_id = item
-
             db.session.execute(
                 text("""
-                    WITH lastid as (
-                    select max(id) as lid from idm_tr.idm_esp_len_tr
+                    WITH lastid AS (
+                        SELECT COALESCE(MAX(id), 0) AS lid FROM idm_tr.idm_esp_len_tr
                     )
                     INSERT INTO idm_tr.idm_esp_len_tr
-                        (id,id_esp, id_len)
+                        (id, id_esp, id_len)
                     VALUES
-                        ((select lastid.lid+1 from lastid), :id_esp, :len_id)
-                    """),
+                        ((SELECT lastid.lid + 1 FROM lastid), :id_esp, :len_id)
+                """),
                 {
                     "id_esp": esp_id,
-                    "len_id": len_id
-                    },
-                )
+                    "len_id": len_id,
+                },
+            )
 
         # 6. Formación continua (prefijo ECO + 7 dígitos)
         for item in cont_items:
@@ -3939,17 +3995,11 @@ def backoffice_create_especialista():
                         "nam_area": nam_area,
                     },
                 )
-        
-        
 
-        # 8. Guardar foto en .../src/assets/especialistas/<esp_id>.jpg
-        foto_guardada = None
+        # 8. Subir foto a S3 como especialistas/<esp_id>.jpg
+        foto_url = None
         if foto_file and foto_file.filename:
-            carpeta_fotos = _resolver_carpeta_fotos_especialistas()
-            print("carpeta_fotos")
-            destino_foto = carpeta_fotos / f"{esp_id}.jpg"
-            foto_file.save(str(destino_foto))
-            foto_guardada = str(destino_foto)
+            foto_url = subir_foto_especialista_s3(esp_id, foto_file)
 
         db.session.commit()
 
@@ -3962,7 +4012,8 @@ def backoffice_create_especialista():
                     "cv_id": cv_id,
                     "ced_prof": ced_prof,
                     "estado": cod_estado,
-                    "foto": f"{esp_id}.jpg" if foto_guardada else None,
+                    "foto": f"{esp_id}.jpg" if foto_url else None,
+                    "foto_url": foto_url,
                 },
             )
         except Exception:
@@ -3972,7 +4023,8 @@ def backoffice_create_especialista():
             "message": f"Especialista {esp_id} registrado correctamente.",
             "id": esp_id,
             "cv_id": cv_id,
-            "foto": f"{esp_id}.jpg" if foto_guardada else None,
+            "foto": f"{esp_id}.jpg" if foto_url else None,
+            "foto_url": foto_url,
         }), 201
     except Exception as e:
         db.session.rollback()

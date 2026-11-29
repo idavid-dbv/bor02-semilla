@@ -3282,8 +3282,8 @@ def backoffice_bloqueos():
                 "suc_name": r["suc_name"],
                 "con_num": r["con_num"],
                 "cit_est": str(r["cit_est"]) if r["cit_est"] is not None else "",
-                "cit_ini": r["cit_ini"].isoformat() if r["cit_ini"] else None,
-                "cit_fin": r["cit_fin"].isoformat() if r["cit_fin"] else None,
+                "cit_ini": r["cit_ini"].strftime("%d/%m/%Y %H:%M") if r["cit_ini"] else None ,
+                "cit_fin": r["cit_fin"].strftime("%d/%m/%Y %H:%M") if r["cit_fin"] else None,
                 "ser_id": r["ser_id"],
             }
             for r in rows

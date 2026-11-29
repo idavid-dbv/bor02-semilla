@@ -17,6 +17,7 @@ import jwt
 import json
 from pathlib import Path
 
+
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", os.getenv("FLASK_SECRET_KEY", "cambiar_esta_llave_en_prod_2026"))
 JWT_EXPIRATION_HOURS = 12
 
@@ -406,6 +407,21 @@ def _obtener_mapa_servicios_por_especialista() -> dict:
                 "ser_inf": bool(r["ser_inf"]),
             })
     return mapa
+
+FORMAS_PAGO_VALIDAS = {
+    "Sin registro",
+    "Banamex",
+    "Santander",
+    "Efectivo",
+    "Directo",
+    "Condonada",
+}
+
+
+def _parsear_dt_y_forzar_1h(cit_ini_str: str) -> tuple[datetime, datetime]:
+    dt_ini = datetime.fromisoformat(cit_ini_str.strip().replace("T", " "))
+    dt_fin = dt_ini + timedelta(hours=1)
+    return dt_ini, dt_fin
 
 S3_BUCKET = os.getenv('S3_BUCKET_NAME')
 AWS_KEY = os.getenv('AWS_ACCESS_KEY_ID')
@@ -2223,16 +2239,26 @@ def obtener_catalogos_bloqueo():
 def guardar_bloqueo():
     """Procesa el registro del bloqueo según el caso seleccionado."""
     data = request.json or {}
-    print("data exception:",data)
-    
-    tipo_bloqueo = data.get('tipo_bloqueo') # '1', '2', '3'
-    fecha_ini = data.get('fecha_ini')       # 'YYYY-MM-DD HH:MM:SS'
-    fecha_fin = data.get('fecha_fin')       # 'YYYY-MM-DD HH:MM:SS'
-    
-    if not tipo_bloqueo or not fecha_ini or not fecha_fin:
-        return jsonify({"error": "Faltan parámetros obligatorios (tipo, fecha inicio, fecha fin)"}), 400
-    
+
+    tipo_bloqueo = data.get('tipo_bloqueo')  # '1', '2', '3'
+    fecha_ini = (data.get('fecha_ini') or '').strip()
+    fecha_fin = (data.get('fecha_fin') or '').strip()
+    motivo = data.get('motivo')
+
+    if not tipo_bloqueo or not fecha_ini:
+        return jsonify({"error": "Faltan parámetros obligatorios (tipo, fecha inicio)"}), 400
+
     try:
+        if tipo_bloqueo == '2' and motivo == "Renta de espacio":
+            dt_ini, dt_fin = _parsear_dt_y_forzar_1h(fecha_ini)
+            fecha_ini_sql = dt_ini.strftime("%Y-%m-%d %H:%M:%S")
+            fecha_fin_sql = dt_fin.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            if not fecha_fin:
+                return jsonify({"error": "Faltan parámetros obligatorios (tipo, fecha inicio, fecha fin)"}), 400
+            fecha_ini_sql = fecha_ini
+            fecha_fin_sql = fecha_fin
+
         query_max_cita = text("""SELECT COALESCE(MAX(id), 0) AS max_id FROM idm_tr.idm_citas_tr""")
         step1 = db.session.execute(query_max_cita).mappings().first()
         id_cita = (step1["max_id"] if step1 else 0) + 1
@@ -2241,7 +2267,8 @@ def guardar_bloqueo():
         stepex = db.session.execute(query_max_exc).mappings().first()
         id_exc = (stepex["max_id"] if stepex else 0) + 1
 
-        # Caso 1: Excepción de Especialista -> Inserta en idm_tr.idm_excepciones_tr
+        arrendatario_externo = (data.get('arrendatario_externo') or '').strip()
+
         if tipo_bloqueo == '1':
             esp_id = data.get('esp_id')
             if not esp_id:
@@ -2254,14 +2281,12 @@ def guardar_bloqueo():
             db.session.execute(q_insert, {
                 "id_exc": id_exc,
                 "esp_id": esp_id,
-                "exc_ini": fecha_ini,
-                "exc_fin": fecha_fin
+                "exc_ini": fecha_ini_sql,
+                "exc_fin": fecha_fin_sql,
             })
 
-        # Caso 2: Suspensión en Consultorio -> Inserta en idm_tr.idm_citas_tr
         elif tipo_bloqueo == '2':
             con_id = data.get('con_id')
-            motivo = data.get('motivo')
             pac_id_code = MAPEO_MOTIVOS.get(motivo)
 
             if not con_id or not pac_id_code:
@@ -2269,10 +2294,6 @@ def guardar_bloqueo():
 
             esp_id_registro = 'EXCIM00001'
             tipo_arrendatario = (data.get('tipo_arrendatario') or 'especialista').strip()
-            arrendatario_externo = (data.get('arrendatario_externo') or '').strip()
-
-            print("motivo:",motivo)
-            print("arrendatario:",tipo_arrendatario)
 
             if motivo == "Renta de espacio":
                 if tipo_arrendatario == 'especialista':
@@ -2288,7 +2309,7 @@ def guardar_bloqueo():
                     return jsonify({"error": "Tipo de arrendatario inválido."}), 400
 
             q_insert = text("""
-                INSERT INTO idm_tr.idm_citas_tr 
+                INSERT INTO idm_tr.idm_citas_tr
                 (id, esp_id, pac_id, con_id, cit_est, cit_ini, cit_fin, cit_age, ser_id)
                 VALUES (:id_cita, :esp_id, :pac_id, :con_id, CAST('Confirmada' as estatus), :cit_ini, :cit_fin, NOW(), NULL)
             """)
@@ -2297,13 +2318,11 @@ def guardar_bloqueo():
                 "esp_id": esp_id_registro,
                 "pac_id": pac_id_code,
                 "con_id": con_id,
-                "cit_ini": fecha_ini,
-                "cit_fin": fecha_fin
+                "cit_ini": fecha_ini_sql,
+                "cit_fin": fecha_fin_sql,
             })
 
-        # Caso 3: Suspensión General -> Inserta en idm_tr.idm_citas_tr para CADA consultorio
         elif tipo_bloqueo == '3':
-            motivo = data.get('motivo')
             pac_id_code = MAPEO_MOTIVOS.get(motivo)
 
             if not pac_id_code:
@@ -2316,18 +2335,18 @@ def guardar_bloqueo():
                 return jsonify({"error": "No se encontraron consultorios registrados."}), 404
 
             q_insert = text("""
-                INSERT INTO idm_tr.idm_citas_tr 
+                INSERT INTO idm_tr.idm_citas_tr
                 (id, esp_id, pac_id, con_id, cit_est, cit_ini, cit_fin, cit_age, ser_id)
                 VALUES (:id_cita, 'EXCIM00001', :pac_id, :con_id, CAST('Confirmada' as estatus), :cit_ini, :cit_fin, NOW(), NULL)
             """)
-            
+
             for con in consultorios:
                 db.session.execute(q_insert, {
                     "id_cita": id_cita,
                     "pac_id": pac_id_code,
                     "con_id": con[0],
-                    "cit_ini": fecha_ini,
-                    "cit_fin": fecha_fin
+                    "cit_ini": fecha_ini_sql,
+                    "cit_fin": fecha_fin_sql,
                 })
                 id_cita += 1
         else:
@@ -2613,6 +2632,7 @@ def backoffice_list_citas():
             p.id AS pago_id,
             p.id_tar,
             p.pag_estatus,
+            p.pag_channel,
             p.pag_ref,
             p.dt_confirmado
         FROM idm_tr.idm_citas_tr c
@@ -2643,6 +2663,12 @@ def backoffice_list_citas():
                 part for part in [r["esp_name"], r["esp_ap_pat"], r["esp_ap_mat"]] if part
             ).strip() or r["esp_id"]
 
+            canal_pago = (
+                str(r["pag_channel"]).strip()
+                if r.get("pag_channel") is not None and str(r["pag_channel"]).strip()
+                else "Sin registro"
+            )
+
             items.append({
                 "id": r["id"],
                 "esp_id": r["esp_id"],
@@ -2650,13 +2676,14 @@ def backoffice_list_citas():
                 "pac_id": r["pac_id"],
                 "con_id": r["con_id"],
                 "con_num": r["con_num"],
-                "suc_name":r["suc_name"],
+                "suc_name": r["suc_name"],
                 "cit_est": str(r["cit_est"]) if r["cit_est"] is not None else "",
                 "cit_ini": r["cit_ini"].strftime("%d/%m/%Y %H:%M") if r["cit_ini"] else None,
                 "cit_fin": r["cit_fin"].isoformat() if r["cit_fin"] else None,
                 "ser_id": r["ser_id"],
                 "pago_id": r["pago_id"],
                 "pag_estatus": str(r["pag_estatus"]) if r["pag_estatus"] is not None else "Sin registro",
+                "pag_channel": canal_pago,
                 "pag_ref": r["pag_ref"],
             })
         return jsonify({"citas": items}), 200
@@ -2671,9 +2698,16 @@ def backoffice_update_cita_estado(cita_id):
     data = request.get_json(silent=True) or {}
     nuevo_cit_est = (data.get("cit_est") or "").strip()
     nuevo_pag_est = (data.get("pag_estatus") or "").strip()
+    nuevo_pag_channel = (
+        data.get("pag_channel").strip()
+        if isinstance(data.get("pag_channel"), str)
+        else ""
+    )
 
-    if not nuevo_cit_est and not nuevo_pag_est:
-        return jsonify({"error": "Debes indicar cit_est o pag_estatus para actualizar."}), 400
+    if not nuevo_cit_est and not nuevo_pag_est and not nuevo_pag_channel:
+        return jsonify({
+            "error": "Debes indicar cit_est, pag_estatus o pag_channel para actualizar."
+        }), 400
 
     try:
         cita = db.session.execute(
@@ -2694,25 +2728,37 @@ def backoffice_update_cita_estado(cita_id):
                 {"cit_est": nuevo_cit_est, "id": cita_id},
             )
 
-        if nuevo_pag_est:
+        if nuevo_pag_est or nuevo_pag_channel:
             pago_existente = db.session.execute(
                 text("SELECT id FROM idm_tr.idm_pagos_tr WHERE id_cit = :id_cit"),
                 {"id_cit": cita_id},
             ).mappings().first()
 
             if pago_existente:
+                set_clauses = ["dt_actualizado = CURRENT_TIMESTAMP"]
+                params_pago = {"id_cit": cita_id}
+
+                if nuevo_pag_est:
+                    set_clauses.append("pag_estatus = CAST(:pag_estatus AS text)")
+                    set_clauses.append("""
+                        dt_confirmado = CASE
+                            WHEN LOWER(:pag_estatus) LIKE '%confirm%' THEN COALESCE(dt_confirmado, CURRENT_TIMESTAMP)
+                            ELSE dt_confirmado
+                        END
+                    """)
+                    params_pago["pag_estatus"] = nuevo_pag_est
+
+                if nuevo_pag_channel:
+                    set_clauses.append("pag_channel = :pag_channel")
+                    params_pago["pag_channel"] = nuevo_pag_channel
+
                 db.session.execute(
-                    text("""
+                    text(f"""
                         UPDATE idm_tr.idm_pagos_tr
-                        SET pag_estatus = CAST(:pag_estatus AS text),
-                            dt_actualizado = CURRENT_TIMESTAMP,
-                            dt_confirmado = CASE
-                                WHEN LOWER(:pag_estatus) LIKE '%confirm%' THEN COALESCE(dt_confirmado, CURRENT_TIMESTAMP)
-                                ELSE dt_confirmado
-                            END
+                        SET {", ".join(set_clauses)}
                         WHERE id_cit = :id_cit
                     """),
-                    {"pag_estatus": nuevo_pag_est, "id_cit": cita_id},
+                    params_pago,
                 )
 
         log_admin_action(
@@ -2720,7 +2766,11 @@ def backoffice_update_cita_estado(cita_id):
             "ACTUALIZAR_CITA_PAGO",
             "cita",
             cita_id,
-            {"cit_est": nuevo_cit_est or None, "pag_estatus": nuevo_pag_est or None},
+            {
+                "cit_est": nuevo_cit_est or None,
+                "pag_estatus": nuevo_pag_est or None,
+                "pag_channel": nuevo_pag_channel or None,
+            },
         )
         db.session.commit()
         return jsonify({"message": "Estado actualizado correctamente."}), 200
@@ -2734,13 +2784,16 @@ def backoffice_update_cita_estado(cita_id):
 def backoffice_reagendar_cita(cita_id):
     data = request.get_json(silent=True) or {}
     cit_ini = (data.get("cit_ini") or "").strip()
-    cit_fin = (data.get("cit_fin") or "").strip()
     con_id = (data.get("con_id") or "").strip()
 
-    if not cit_ini or not cit_fin:
-        return jsonify({"error": "Debes proporcionar cit_ini y cit_fin."}), 400
+    if not cit_ini:
+        return jsonify({"error": "Debes proporcionar cit_ini."}), 400
 
     try:
+        dt_ini, dt_fin = _parsear_dt_y_forzar_1h(cit_ini)
+        cit_ini_sql = dt_ini.strftime("%Y-%m-%d %H:%M:%S")
+        cit_fin_sql = dt_fin.strftime("%Y-%m-%d %H:%M:%S")
+
         actual = db.session.execute(
             text("SELECT id, cit_ini, cit_fin, con_id FROM idm_tr.idm_citas_tr WHERE id = :id"),
             {"id": cita_id},
@@ -2749,7 +2802,16 @@ def backoffice_reagendar_cita(cita_id):
         if not actual:
             return jsonify({"error": "Cita no encontrada."}), 404
 
-        nuevo_con_id = con_id if con_id else actual["con_id"]
+        if con_id:
+            existe_con = db.session.execute(
+                text("SELECT id FROM idm_tc.idm_consultorio_tc WHERE id = :con_id"),
+                {"con_id": con_id},
+            ).mappings().first()
+            if not existe_con:
+                return jsonify({"error": "El consultorio seleccionado no existe."}), 400
+            nuevo_con_id = con_id
+        else:
+            nuevo_con_id = actual["con_id"]
 
         db.session.execute(
             text("""
@@ -2760,8 +2822,8 @@ def backoffice_reagendar_cita(cita_id):
                 WHERE id = :id
             """),
             {
-                "cit_ini": cit_ini,
-                "cit_fin": cit_fin,
+                "cit_ini": cit_ini_sql,
+                "cit_fin": cit_fin_sql,
                 "con_id": nuevo_con_id,
                 "id": cita_id,
             },
@@ -2773,8 +2835,16 @@ def backoffice_reagendar_cita(cita_id):
             "cita",
             cita_id,
             {
-                "anterior": {"cit_ini": str(actual["cit_ini"]), "cit_fin": str(actual["cit_fin"]), "con_id": actual["con_id"]},
-                "nuevo": {"cit_ini": cit_ini, "cit_fin": cit_fin, "con_id": nuevo_con_id},
+                "anterior": {
+                    "cit_ini": str(actual["cit_ini"]),
+                    "cit_fin": str(actual["cit_fin"]),
+                    "con_id": actual["con_id"],
+                },
+                "nuevo": {
+                    "cit_ini": cit_ini_sql,
+                    "cit_fin": cit_fin_sql,
+                    "con_id": nuevo_con_id,
+                },
             },
         )
         db.session.commit()
@@ -2830,9 +2900,21 @@ def backoffice_citas_catalogos():
 
         consultorios = db.session.execute(
             text("""
-                SELECT id, con_num, id_suc, con_type, con_inf, con_psic, con_psiq, con_nutr, con_otro, con_onl
-                FROM idm_tc.idm_consultorio_tc
-                ORDER BY id_suc, con_num
+                SELECT
+                    cns.id,
+                    cns.con_num,
+                    cns.id_suc,
+                    suc.suc_name,
+                    cns.con_type,
+                    cns.con_inf,
+                    cns.con_psic,
+                    cns.con_psiq,
+                    cns.con_nutr,
+                    cns.con_otro,
+                    cns.con_onl
+                FROM idm_tc.idm_consultorio_tc cns
+                LEFT JOIN idm_tc.idm_sucursal_tc suc ON suc.id = cns.id_suc
+                ORDER BY suc.suc_name, cns.con_num
             """)
         ).mappings().all()
 
@@ -2887,18 +2969,13 @@ def backoffice_verificar_horario():
     suc_id = (data.get("id_suc") or "").strip()
     con_id = (data.get("con_id") or "").strip()
     cit_ini_str = (data.get("cit_ini") or "").strip()
-    cit_fin_str = (data.get("cit_fin") or "").strip()
 
-    if not esp_id or not cit_ini_str or not cit_fin_str:
-        return jsonify({"error": "esp_id, cit_ini y cit_fin son requeridos."}), 400
+    if not esp_id or not cit_ini_str:
+        return jsonify({"error": "esp_id y cit_ini son requeridos."}), 400
 
     try:
-        dt_ini = datetime.fromisoformat(cit_ini_str.replace("T", " "))
-        dt_fin = datetime.fromisoformat(cit_fin_str.replace("T", " "))
-        if dt_fin <= dt_ini:
-            return jsonify({"error": "La hora de fin debe ser posterior a la de inicio."}), 400
+        dt_ini, dt_fin = _parsear_dt_y_forzar_1h(cit_ini_str)
 
-        # En Python weekday(): lunes=0 ... domingo=6
         sem_day = dt_ini.weekday()
         t_ini = dt_ini.time()
         t_fin = dt_fin.time()
@@ -2922,7 +2999,6 @@ def backoffice_verificar_horario():
             for h in horarios
         )
 
-        # Revisar posible overbooking en especialista o consultorio
         empalmes = db.session.execute(
             text("""
                 SELECT COUNT(*)
@@ -2974,19 +3050,20 @@ def backoffice_create_cita():
     email = (data.get("email") or "").strip()
 
     cit_ini = (data.get("cit_ini") or "").strip()
-    cit_fin = (data.get("cit_fin") or "").strip()
     cit_est = (data.get("cit_est") or "Confirmada").strip()
     pag_estatus = (data.get("pag_estatus") or "Pendiente").strip()
+    pag_channel = (data.get("pag_channel") or "Sin registro").strip() or "Sin registro"
     confirmar_fuera_horario = bool(data.get("confirmar_fuera_horario", False))
 
     men_name = (data.get("men_name") or "").strip()
     men_edad = data.get("men_edad")
 
-    if not all([suc_id, esp_id, ser_id, con_id, tar_id, pac_name, pac_ap_pat, whatsapp, email, cit_ini, cit_fin]):
+    if not all([suc_id, esp_id, ser_id, con_id, tar_id, pac_name, pac_ap_pat, whatsapp, email, cit_ini]):
         return jsonify({"error": "Faltan campos obligatorios para crear la cita."}), 400
 
     try:
-        # Verificar servicio y si es infantil
+        dt_ini, dt_fin = _parsear_dt_y_forzar_1h(cit_ini)
+
         servicio = db.session.execute(
             text("SELECT id, ser_name, ser_inf FROM idm_tc.idm_servicio_tc WHERE id = :ser_id"),
             {"ser_id": ser_id},
@@ -2998,7 +3075,6 @@ def backoffice_create_cita():
         if es_infantil and (not men_name or men_edad in (None, "")):
             return jsonify({"error": "Para servicios infantiles/adolescentes se requiere nombre y edad del menor."}), 400
 
-        # Validar tarifa correspondiente al servicio y sucursal
         tarifa = db.session.execute(
             text("""
                 SELECT id, tar_mon
@@ -3010,9 +3086,6 @@ def backoffice_create_cita():
         if not tarifa:
             return jsonify({"error": "La tarifa seleccionada no corresponde al servicio y sucursal elegidos."}), 400
 
-        # Validación de horario disponible
-        dt_ini = datetime.fromisoformat(cit_ini.replace("T", " "))
-        dt_fin = datetime.fromisoformat(cit_fin.replace("T", " "))
         horarios = db.session.execute(
             text("""
                 SELECT hora_ini, hora_fin
@@ -3035,13 +3108,11 @@ def backoffice_create_cita():
                 "requiere_confirmacion": True,
             }), 409
 
-        # 1. Generar IDs consecutivos con id2 del estado de la sucursal
         id2 = _obtener_id2_estado_sucursal(suc_id)
         pac_id = _generar_consecutivo_prefijo("idm_tc.idm_paciente_tc", f"I{id2}", 10)
         tel_id = _generar_consecutivo_prefijo("idm_tc.idm_telefono_tc", id2, 10)
         ema_id = _generar_consecutivo_prefijo("idm_tc.idm_email_tc", id2, 10)
 
-        # 2. Insertar paciente
         db.session.execute(
             text("""
                 INSERT INTO idm_tc.idm_paciente_tc (id, pac_name, pac_ap_pat, pac_ap_mat, pac_edad)
@@ -3056,7 +3127,6 @@ def backoffice_create_cita():
             },
         )
 
-        # 3. Insertar menor si aplica
         men_id = None
         if es_infantil:
             men_id = _generar_consecutivo_prefijo("idm_tc.idm_menor_tc", f"M{id2}", 10)
@@ -3073,7 +3143,6 @@ def backoffice_create_cita():
                 },
             )
 
-        # 4. Insertar teléfono y correo vinculados a id_pac (id_esp vacío/NULL)
         db.session.execute(
             text("""
                 INSERT INTO idm_tc.idm_telefono_tc (id, cla_pai, num_tel, id_pac, id_esp)
@@ -3102,14 +3171,13 @@ def backoffice_create_cita():
         query_max_cita = text("""SELECT COALESCE(MAX(id), 0) AS max_id FROM idm_tr.idm_citas_tr""")
         step1 = db.session.execute(query_max_cita).mappings().first()
         id_cita = (step1["max_id"] if step1 else 0) + 1
-        
-        # 5. Insertar cita
+
         cita_id = db.session.execute(
             text("""
                 INSERT INTO idm_tr.idm_citas_tr
                     (id, esp_id, pac_id, con_id, cit_est, cit_ini, cit_fin, cit_age, ser_id)
                 VALUES
-                    (:id_cita,:esp_id, :pac_id, :con_id, CAST(:cit_est AS estatus),
+                    (:id_cita, :esp_id, :pac_id, :con_id, CAST(:cit_est AS estatus),
                      CAST(:cit_ini AS timestamp), CAST(:cit_fin AS timestamp),
                      CURRENT_TIMESTAMP, :ser_id)
                 RETURNING id
@@ -3122,33 +3190,32 @@ def backoffice_create_cita():
                 "cit_ini": dt_ini.strftime("%Y-%m-%d %H:%M:%S"),
                 "cit_fin": dt_fin.strftime("%Y-%m-%d %H:%M:%S"),
                 "ser_id": ser_id,
-                "id_cita": id_cita
+                "id_cita": id_cita,
             },
         ).scalar()
-
-        # 6. Insertar pago asociado a la cita y a la tarifa seleccionada
 
         query_max_pago = text("""SELECT COALESCE(MAX(id), 0) AS max_id FROM idm_tr.idm_pagos_tr""")
         step1 = db.session.execute(query_max_pago).mappings().first()
         id_pago = (step1["max_id"] if step1 else 0) + 1
-        
+
         referencia = f"CITA-{pac_name.replace(' ', '-')}-{pac_ap_pat.replace(' ', '-')}-{cita_id}"[:100]
         pago_id = db.session.execute(
             text("""
                 INSERT INTO idm_tr.idm_pagos_tr
-                    (id,id_cit, id_tar, dt_creado, dt_confirmado, dt_actualizado, pag_estatus, pag_ref)
+                    (id, id_cit, id_tar, dt_creado, dt_confirmado, dt_actualizado, pag_estatus, pag_channel, pag_ref)
                 VALUES
-                    (:id_pago,:id_cit, :id_tar, CURRENT_TIMESTAMP,
+                    (:id_pago, :id_cit, :id_tar, CURRENT_TIMESTAMP,
                      CASE WHEN LOWER(:pag_estatus) LIKE '%confirm%' THEN CURRENT_TIMESTAMP ELSE NULL END,
-                     CURRENT_TIMESTAMP, CAST(:pag_estatus AS estatus_p), :pag_ref)
+                     CURRENT_TIMESTAMP, CAST(:pag_estatus AS estatus_p), :pag_channel, :pag_ref)
                 RETURNING id
             """),
             {
                 "id_cit": cita_id,
                 "id_tar": tar_id,
                 "pag_estatus": pag_estatus,
+                "pag_channel": pag_channel,
                 "pag_ref": referencia,
-                "id_pago": id_pago
+                "id_pago": id_pago,
             },
         ).scalar()
 
@@ -3163,6 +3230,7 @@ def backoffice_create_cita():
                 "pago_id": pago_id,
                 "tar_id": tar_id,
                 "len_id": len_id,
+                "pag_channel": pag_channel,
                 "fuera_de_horario": fuera_de_horario,
             },
         )

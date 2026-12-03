@@ -35,6 +35,48 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+def _evolution_config(instance_override: str | None = None):
+    base_url = (os.getenv("EVOLUTION_API_URL") or "http://localhost:8080").rstrip("/")
+    api_key = (os.getenv("EVOLUTION_API_KEY") or "Ideal2025").strip()
+    instance = (
+        (instance_override or "").strip()
+        or (os.getenv("EVOLUTION_INSTANCE_NAME") or "idealmente").strip()
+    )
+    compose_dir = (os.getenv("EVOLUTION_COMPOSE_DIR") or "/home/ubuntu/evolution").strip()
+    service_name = (os.getenv("EVOLUTION_SERVICE_NAME") or "evolution-api").strip()
+    return base_url, api_key, instance, compose_dir, service_name
+
+def _extraer_qr_y_estado(payload: dict) -> tuple[str | None, str]:
+    """
+    Normaliza distintas respuestas posibles de Evolution API v2
+    para /instance/connectionState y /instance/connect.
+    """
+    if not isinstance(payload, dict):
+        return None, "unknown"
+
+    # Buscar base64 del QR en posibles ubicaciones
+    qr_base64 = (
+        payload.get("base64")
+        or (payload.get("qrcode") or {}).get("base64")
+        or (payload.get("data") or {}).get("base64")
+    )
+
+    # Algunos endpoints devuelven el string sin prefijo data:image
+    if isinstance(qr_base64, str) and qr_base64.strip():
+        qr_clean = qr_base64.strip()
+        if not qr_clean.startswith("data:image"):
+            qr_clean = f"data:image/png;base64,{qr_clean}"
+    else:
+        qr_clean = None
+
+    estado = (
+        (payload.get("instance") or {}).get("state")
+        or payload.get("state")
+        or (payload.get("data") or {}).get("state")
+        or ("qr" if qr_clean else "unknown")
+    )
+    return qr_clean, str(estado)
+
 def enviar_whatsapp_en_segundo_plan(telefono, mensaje, pac_phone, pac_mens):
     def tarea():
         try:
@@ -3115,7 +3157,7 @@ def backoffice_create_cita():
     men_name = (data.get("men_name") or "").strip()
     men_edad = data.get("men_edad")
 
-    if not all([suc_id, esp_id, ser_id, con_id, tar_id, pac_name, pac_ap_pat, whatsapp, email, cit_ini]):
+    if not all([suc_id, esp_id, ser_id, con_id, tar_id, pac_name, pac_ap_pat, whatsapp, cit_ini]):
         return jsonify({"error": "Faltan campos obligatorios para crear la cita."}), 400
 
     try:
@@ -3293,16 +3335,179 @@ def backoffice_create_cita():
         )
         db.session.commit()
 
+        print("El mensaje empieza a enviarse")
+        query_mensaje = text("""select ist.suc_name, ict.con_num
+        ,concat(iet.esp_name, ' ', iet.esp_ap_pat  ) as name_esp
+        ,ist2.ser_name
+        ,concat(ipt.pac_name , ' ', ipt.pac_ap_pat ) as name_pac
+        ,ipt.pac_edad
+        ,itt.num_tel
+        ,coalesce(imt.men_name,'NULL') as men_name
+        ,imt.men_edad
+        ,cast(cit.cit_ini as time) as hora
+        ,cast(cit.cit_ini as date) as dia
+        ,case when ift.id is null then 'NO' else 'SI' end as ift_id
+        ,coalesce(ift.txt_raz_soc,'NULL') as txt_raz_soc
+        ,coalesce(ift.txt_cp,'NULL') as txt_cp
+        ,coalesce(ift.txt_uso_cfdi,'NULL') as txt_uso_cfdi
+        ,coalesce(ift.txt_reg_fis,'NULL') as txt_reg_fis
+        ,coalesce(ift.txt_ema_fac,'NULL') as txt_ema_fac
+        ,coalesce(ift.num_id_cita,0) as num_id_cita
+        ,coalesce(ift.txt_rfc,'NULL') as txt_rfc
+        ,coalesce(pag.estatus,'pendiente') as pago
+        from idm_tr.idm_citas_tr cit
+                inner join idm_tc.idm_consultorio_tc ict on ict.id = cit.con_id
+                inner join idm_tc.idm_sucursal_tc ist on ist.id = ict.id_suc
+                inner join idm_tc.idm_especialista_tc iet on iet.id = cit.esp_id
+                inner join idm_tc.idm_servicio_tc ist2 on ist2.id = cit.ser_id
+                inner join idm_tc.idm_paciente_tc ipt on ipt.id = cit.pac_id
+                inner join idm_tr.idm_pagos_tr pag on pag.id_cit = cit.id
+                left join idm_tc.idm_menor_tc imt on imt.id_tutor = ipt.id
+                inner join idm_tc.idm_telefono_tc itt on itt.id_pac = ipt.id
+                left join idm_tr.idm_facturacion_tr ift on ift.num_id_cita = cit.id
+                where
+		    cit.id = :id_cita; """)
+
+        print("ejecutando consulta")
+        dat_mens=db.session.execute(query_mensaje, {"id_cita":cita_id}).mappings().first()
+        
+        print("Consulta exitosa")
+        suc_name = dat_mens["suc_name"]
+        con_num = dat_mens["con_num"]
+        name_esp = dat_mens["name_esp"]
+        ser_name = dat_mens["ser_name"]
+        name_pac = dat_mens["name_pac"]
+        pac_edad = dat_mens["pac_edad"]
+        num_tel = dat_mens["num_tel"]
+        men_name = dat_mens["men_name"]
+        men_edad = dat_mens["men_edad"]
+        hora = dat_mens["hora"]
+        dia = dat_mens["dia"]
+        ift_id = dat_mens["ift_id"]
+        txt_raz_soc = dat_mens["txt_raz_soc"]
+        txt_cp = dat_mens["txt_cp"]
+        txt_uso_cfdi = dat_mens["txt_uso_cfdi"]
+        txt_reg_fis = dat_mens["txt_reg_fis"]
+        txt_ema_fac = dat_mens["txt_ema_fac"]
+        num_id_cita = dat_mens["num_id_cita"]
+        txt_rfc = dat_mens["txt_rfc"]
+        txt_pago = dat_mens["pago"]
+
+
+        objeto_fecha = datetime.strptime(str(dia), "%Y-%m-%d")
+        dia = objeto_fecha.strftime("%d/%b/%Y").lower()
+
+        print("consulta completa")
+
+        texto_notificacion=""
+
+        link = ""
+
+        if suc_name == "San Vicente":
+            link = "https://maps.app.goo.gl/vxMy1TjSqLPszMha7"
+        elif suc_name == "Vallarta Villas":
+            link = "https://maps.app.goo.gl/se7uTKB743p8T12W6"
+        else:
+            pass
+
+        if men_name != "NULL":
+            texto_notificacion =f"""🚨 *Nueva Cita Registrada*
+
+               Se ha confirmado una nueva cita en el sistema:
+
+                🏢 *Sucursal:* {suc_name}
+                🏪 *Consultorio:* {con_num}
+                👩‍💼 *Especialista:*¨{name_esp}
+                🏥 *Servicio:* {ser_name}
+                🧘‍♀️ *Paciente:* {name_pac} edad: {pac_edad}
+                🗓️ *Fecha:* {dia}
+                🕑 *Hora:* {hora}
+                📱 *Contacto:* {num_tel}
+                🧒 *Menor:* {men_name} edad: {men_edad}
+
+                Este es un aviso automático enviado por el sistema."""
+
+        elif ift_id == "SI":
+            texto_notificacion = f"""🚨 *Nueva Cita Registrada*
+
+               Se ha confirmado una nueva cita en el sistema:
+
+                🏢 *Sucursal:* {suc_name}
+                🏪 *Consultorio:* {con_num}
+                👩‍💼 *Especialista:*¨{name_esp}
+                🏥 *Servicio:* {ser_name}
+                🧘‍♀️ *Paciente:* {name_pac} edad: {pac_edad}
+                🗓️ *Fecha:* {dia}
+                🕑 *Hora:* {hora}
+                📱 *Contacto:* {num_tel}
+
+                Datos para factura:
+                *RFC:* {txt_rfc}
+                *Razon Social:* {txt_raz_soc}
+                *Código Postal:* {txt_cp}
+                *Uso de CFDI:* {txt_uso_cfdi}
+                *Regimen Fiscal:*{txt_reg_fis}
+                *Email:*{txt_ema_fac}
+                *Cita:*{num_id_cita}
+                
+
+                Este es un aviso automático enviado por el sistema."""
+            
+        else:
+            texto_notificacion = f"""🚨 *Nueva Cita Registrada*
+
+               Se ha confirmado una nueva cita en el sistema:
+
+                🏢 *Sucursal:* {suc_name}
+                🏪 *Consultorio:* {con_num}
+                👩‍💼 *Especialista:*¨{name_esp}
+                🏥 *Servicio:* {ser_name}
+                🧘‍♀️ *Paciente:* {name_pac} edad: {pac_edad}
+                🗓️ *Fecha:* {dia}
+                🕑 *Hora:* {hora}
+                📱 *Contacto:* {num_tel}
+
+                Este es un aviso automático enviado por el sistema."""
+
+
+        texto_paciente =f"""Gracias {name_pac} por agendar con IDEALMENTE 🧠, para confirmar tu cita envía tu comprobante de pago a través de esta conversación por favor.
+               
+               Información de la cita:
+
+                🏢 *Sucursal:* {suc_name}
+                👩‍💼 *Especialista:*¨{name_esp}
+                🏥 *Servicio:* {ser_name}
+                🗓️ *Fecha:* {dia}
+                🕑 *Hora:* {hora}.
+
+                Te compartimos nuestra ubicación:
+                {link}
+
+                Este es un aviso automático enviado por el sistema."""
+
+
+        # --- 3. Disparar el envío por WhatsApp de forma asíncrona ---
+        print("Listo para enviar")
+        print("numero:",num_tel)
+        enviar_whatsapp_en_segundo_plan(NUMERO_DESTINO, texto_notificacion,num_tel,texto_paciente)
+
+        # --- 4. Responder al cliente de inmediato ---
+        print("mensaje entregado correctamente")
         return jsonify({
+            "exito": True,
             "message": "Cita y pago registrados correctamente.",
-            "cita_id": cita_id,
-            "pago_id": pago_id,
+            "cita_id": id_cita,
+             "pago_id": pago_id,
             "pac_id": pac_id,
             "men_id": men_id,
         }), 201
+    
     except Exception as e:
+        print("error: No se pudo enviar el mensaje.", {str(e)})
+        logger.info("error: No se pudo enviar el mensaje. {str(e)}")
         db.session.rollback()
         return jsonify({"error": f"No se pudo registrar la cita: {str(e)}"}), 400
+        
 
 @app.route("/api/admin/backoffice/bloqueos", methods=["GET"])
 @admin_required()
@@ -4625,7 +4830,117 @@ def backoffice_delete_horario_especialista(esp_id, horario_id):
         db.session.rollback()
         return jsonify({"error": f"Error al eliminar horario: {str(e)}"}), 500
 
+@app.route("/api/admin/whatsapp/estado", methods=["GET"])
+@admin_required()
+def admin_whatsapp_estado():
+    base_url, api_key, instance, _, _ = _evolution_config(request.args.get("instance"))
+    headers = {"apikey": api_key}
 
+    try:
+        r_state = requests.get(
+            f"{base_url}/instance/connectionState/{instance}",
+            headers=headers,
+            timeout=10,
+        )
+        data_state = r_state.json() if r_state.content else {}
+        _, estado = _extraer_qr_y_estado(data_state)
+
+        qr_base64 = None
+        if estado.lower() not in ("open", "connected"):
+            r_qr = requests.get(
+                f"{base_url}/instance/connect/{instance}",
+                headers=headers,
+                timeout=15,
+            )
+            data_qr = r_qr.json() if r_qr.content else {}
+            qr_base64, estado_qr = _extraer_qr_y_estado(data_qr)
+            if estado_qr != "unknown":
+                estado = estado_qr
+
+        return jsonify({
+            "instance": instance,
+            "state": estado,
+            "connected": estado.lower() in ("open", "connected"),
+            "qr_base64": qr_base64,
+        }), 200
+    except requests.RequestException as exc:
+        return jsonify({
+            "instance": instance,
+            "state": "offline",
+            "connected": False,
+            "qr_base64": None,
+            "error": f"No se pudo consultar Evolution API: {str(exc)}",
+        }), 502
+
+
+@app.route("/api/admin/whatsapp/reiniciar-y-qr", methods=["POST"])
+@admin_required()
+def admin_whatsapp_reiniciar_y_qr():
+    body = request.get_json(silent=True) or {}
+    base_url, api_key, instance, compose_dir, service_name = _evolution_config(
+        body.get("instance")
+    )
+    headers = {"apikey": api_key}
+
+    try:
+        # 1. Reiniciar contenedor de Evolution API en /home/ubuntu/evolution
+        proc = subprocess.run(
+            ["docker", "compose", "-f", f"{compose_dir}/docker-compose.yml", "restart", service_name],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            return jsonify({
+                "error": "No se pudo reiniciar el contenedor evolution_api.",
+                "detalle": (proc.stderr or proc.stdout or "").strip(),
+            }), 500
+
+        # 2. Esperar brevemente a que el servicio responda en localhost:8080
+        qr_base64 = None
+        estado = "restarting"
+        ultimo_error = None
+
+        for _ in range(8):
+            time.sleep(2)
+            try:
+                r_qr = requests.get(
+                    f"{base_url}/instance/connect/{instance}",
+                    headers=headers,
+                    timeout=10,
+                )
+                if r_qr.status_code == 200:
+                    data_qr = r_qr.json() if r_qr.content else {}
+                    qr_base64, estado = _extraer_qr_y_estado(data_qr)
+                    if qr_base64 or estado.lower() in ("open", "connected"):
+                        break
+            except requests.RequestException as exc:
+                ultimo_error = str(exc)
+
+        try:
+            log_admin_action(
+                g.admin_user["id"],
+                "REINICIAR_EVOLUTION_WHATSAPP",
+                "whatsapp_instance",
+                instance,
+                {"state": estado, "has_qr": bool(qr_base64)},
+            )
+        except Exception:
+            pass
+
+        return jsonify({
+            "message": "Contenedor reiniciado. Escanea el código QR si la sesión está desconectada.",
+            "instance": instance,
+            "state": estado,
+            "connected": estado.lower() in ("open", "connected"),
+            "qr_base64": qr_base64,
+            "warning": ultimo_error,
+        }), 200
+
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "Tiempo de espera agotado al reiniciar el contenedor."}), 504
+    except Exception as exc:
+        return jsonify({"error": f"Error al reiniciar servicio de WhatsApp: {str(exc)}"}), 500
 
 
 if __name__ == '__main__':

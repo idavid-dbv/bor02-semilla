@@ -19,6 +19,7 @@ from pathlib import Path
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 import subprocess
+import shutil
 
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", os.getenv("FLASK_SECRET_KEY", "cambiar_esta_llave_en_prod_2026"))
@@ -77,6 +78,15 @@ def _extraer_qr_y_estado(payload: dict) -> tuple[str | None, str]:
         or ("qr" if qr_clean else "unknown")
     )
     return qr_clean, str(estado)
+
+def _resolver_binario_docker() -> str:
+    encontrado = shutil.which("docker")
+    if encontrado:
+        return encontrado
+    for candidato in ("/usr/bin/docker", "/usr/local/bin/docker", "/snap/bin/docker"):
+        if os.path.exists(candidato):
+            return candidato
+    return "/usr/bin/docker"
 
 def enviar_whatsapp_en_segundo_plan(telefono, mensaje, pac_phone, pac_mens):
     def tarea():
@@ -4885,8 +4895,9 @@ def admin_whatsapp_reiniciar_y_qr():
 
     try:
         # 1. Reiniciar contenedor de Evolution API en /home/ubuntu/evolution
+        docker_bin = _resolver_binario_docker()
         proc = subprocess.run(
-            ["docker", "compose", "-f", f"{compose_dir}/docker-compose.yml", "restart", service_name],
+            [docker_bin, "compose", "-f", f"{compose_dir}/docker-compose.yml", "restart", service_name],
             capture_output=True,
             text=True,
             timeout=60,

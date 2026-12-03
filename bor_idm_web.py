@@ -29,7 +29,7 @@ JWT_EXPIRATION_HOURS = 12
 EVOLUTION_LOCAL_URL = os.environ.get('EVOLUTION_URL', 'http://localhost:8080')
 API_KEY = os.environ.get('API_KEY', 'Ideal2025')
 INSTANCE_NAME = os.environ.get('INSTANCE_NAME', 'cliente_idealmente')
-NUMERO_DESTINO = "5213222887047" # El número propio o del administrador donde quieres recibirlo
+NUMERO_DESTINO = "5215655605191" # El número propio o del administrador donde quieres recibirlo
 
 logging.basicConfig(
     level=logging.INFO,
@@ -3365,7 +3365,7 @@ def backoffice_create_cita():
         ,coalesce(ift.txt_ema_fac,'NULL') as txt_ema_fac
         ,coalesce(ift.num_id_cita,0) as num_id_cita
         ,coalesce(ift.txt_rfc,'NULL') as txt_rfc
-        ,coalesce(pag.estatus,'pendiente') as pago
+        ,coalesce(pag.pag_estatus,'Pendiente') as pago
         from idm_tr.idm_citas_tr cit
                 inner join idm_tc.idm_consultorio_tc ict on ict.id = cit.con_id
                 inner join idm_tc.idm_sucursal_tc ist on ist.id = ict.id_suc
@@ -4953,6 +4953,99 @@ def admin_whatsapp_reiniciar_y_qr():
         return jsonify({"error": "Tiempo de espera agotado al reiniciar el contenedor."}), 504
     except Exception as exc:
         return jsonify({"error": f"Error al reiniciar servicio de WhatsApp: {str(exc)}"}), 500
+    
+@app.route("/api/admin/whatsapp/reset-instancia", methods=["POST"])
+@admin_required()
+def admin_whatsapp_reset_instancia():
+    body = request.get_json(silent=True) or {}
+    recrear = bool(body.get("recrear", True))
+    base_url, api_key, instance, _, _ = _evolution_config(body.get("instance"))
+    headers = {
+        "apikey": api_key,
+        "Content-Type": "application/json",
+    }
+
+    try:
+        # 1. Intentar cerrar sesión / desconectar instancia actual en Evolution API
+        try:
+            requests.delete(
+                f"{base_url}/instance/logout/{instance}",
+                headers=headers,
+                timeout=12,
+            )
+        except requests.RequestException:
+            pass
+
+        # 2. Si se solicita recrear, asegurar que la instancia exista en Evolution API v2
+        if recrear:
+            payload_create = {
+                "instanceName": instance,
+                "integration": "WHATSAPP-BAILEYS",
+                "qrcode": True,
+            }
+            r_create = requests.post(
+                f"{base_url}/instance/create",
+                headers=headers,
+                json=payload_create,
+                timeout=15,
+            )
+            # Si ya existe (por ejemplo 403/409/400), continuamos para solicitar el QR
+            if r_create.status_code not in (200, 201, 400, 403, 409):
+                detalle = r_create.text[:300] if r_create.text else ""
+                return jsonify({
+                    "error": f"Error al recrear la instancia '{instance}' en Evolution API.",
+                    "detalle": detalle,
+                }), 502
+
+        # 3. Solicitar código QR fresco
+        qr_base64 = None
+        estado = "qr"
+        for _ in range(5):
+            r_qr = requests.get(
+                f"{base_url}/instance/connect/{instance}",
+                headers=headers,
+                timeout=12,
+            )
+            if r_qr.status_code == 200:
+                data_qr = r_qr.json() if r_qr.content else {}
+                qr_base64, estado_detectado = _extraer_qr_y_estado(data_qr)
+                if estado_detectado != "unknown":
+                    estado = estado_detectado
+                if qr_base64 or estado.lower() in ("open", "connected"):
+                    break
+            time.sleep(1.5)
+
+        try:
+            log_admin_action(
+                g.admin_user["id"],
+                "RESET_RECREAR_INSTANCIA_WHATSAPP",
+                "whatsapp_instance",
+                instance,
+                {"recrear": recrear, "state": estado, "has_qr": bool(qr_base64)},
+            )
+        except Exception:
+            pass
+
+        return jsonify({
+            "message": (
+                f"Sesión cerrada y QR solicitado para '{instance}'."
+                if not recrear
+                else f"Instancia '{instance}' reiniciada/recreada y QR solicitado."
+            ),
+            "instance": instance,
+            "state": estado,
+            "connected": estado.lower() in ("open", "connected"),
+            "qr_base64": qr_base64,
+        }), 200
+
+    except requests.RequestException as exc:
+        return jsonify({
+            "error": f"Error de comunicación con Evolution API: {str(exc)}",
+        }), 502
+    except Exception as exc:
+        return jsonify({
+            "error": f"Error inesperado al resetear la instancia: {str(exc)}",
+        }), 500
 
 
 if __name__ == '__main__':

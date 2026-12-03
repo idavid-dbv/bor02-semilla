@@ -29,7 +29,7 @@ JWT_EXPIRATION_HOURS = 12
 EVOLUTION_LOCAL_URL = os.environ.get('EVOLUTION_URL', 'http://localhost:8080')
 API_KEY = os.environ.get('API_KEY', 'Ideal2025')
 INSTANCE_NAME = os.environ.get('INSTANCE_NAME', 'cliente_idealmente')
-NUMERO_DESTINO = "5215655605191" # El número propio o del administrador donde quieres recibirlo
+NUMERO_DESTINO = "5213222887047" # El número propio o del administrador donde quieres recibirlo
 
 logging.basicConfig(
     level=logging.INFO,

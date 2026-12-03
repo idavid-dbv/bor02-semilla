@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+import subprocess
 
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", os.getenv("FLASK_SECRET_KEY", "cambiar_esta_llave_en_prod_2026"))
@@ -4902,7 +4903,7 @@ def admin_whatsapp_reiniciar_y_qr():
         ultimo_error = None
 
         for _ in range(8):
-            time.sleep(2)
+            tm.sleep(2)
             try:
                 r_qr = requests.get(
                     f"{base_url}/instance/connect/{instance}",

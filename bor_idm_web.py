@@ -1509,6 +1509,34 @@ primaria para tratar cualquier condición que pueda tener. """
         return jsonify({'error': 'Error interno del servidor'}), 500
 
 
+@app.route("/api/catalogos/paises", methods=["GET"])
+def public_catalogos_paises():
+    try:
+        paises = db.session.execute(
+            text("""
+                SELECT id3, id2, c_name, off_name, cla_pai
+                FROM idm_tc.idm_country_tc
+                WHERE cla_pai IS NOT NULL AND c_name IS NOT NULL
+                ORDER BY
+                    CASE WHEN cla_pai = 52 OR UPPER(id3) = 'MEX' THEN 0 ELSE 1 END,
+                    c_name ASC,
+                    cla_pai ASC
+            """)
+        ).mappings().all()
+
+        return jsonify({
+            "paises": [
+                {
+                    **dict(r),
+                    "cla_pai": int(r["cla_pai"]),
+                }
+                for r in paises
+            ]
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": f"Error al cargar catálogo de países: {str(e)}"}), 500
+
 # ==============================================================================
 # 4. REGISTRO FINAL DE CITA (TRANSACCIÓN ATÓMICA AL FINAL DEL FLUJO MULTI-PASO)
 # ==============================================================================
@@ -1646,7 +1674,7 @@ def obtener_instrucciones_pago():
 def confirmar_y_guardar_cita():
     try:
         payload = request.get_json() or {}
-        
+
         cita = payload.get('cita', {})
         paciente = payload.get('paciente', {})
         firma = payload.get('firma', {})
@@ -1655,28 +1683,32 @@ def confirmar_y_guardar_cita():
         id_suc = cita.get('ubicacion_id', '1')
         id_ser = cita.get('servicio_id', '1')
 
+        raw_cla_pai = paciente.get('cla_pai')
+        try:
+            cla_pai = int(raw_cla_pai) if raw_cla_pai not in (None, '') else 52
+        except (ValueError, TypeError):
+            cla_pai = 52
+
         # ---------------------------------------------------------------------
         # 1. GENERAR ID DE PACIENTE E INSERTAR
         # ---------------------------------------------------------------------
         query_busqueda_paciente1 = text("""SELECT MAX(CAST(SUBSTRING(id, 4, 7) AS INT)) AS max_num
                 FROM idm_tc.idm_paciente_tc""")
-        
-        query_busqueda_ciudad = text("""SELECT SUBSTRING(id_cit, 3, 2) AS city 
+
+        query_busqueda_ciudad = text("""SELECT SUBSTRING(id_cit, 3, 2) AS city
                 FROM idm_tc.idm_sucursal_tc
                 WHERE id = :id_suc""")
-        
+
         query_busqueda_servicio = text("""SELECT CASE WHEN ser_inf is true then '1' else '0' end AS ser_inf
                 FROM idm_tc.idm_servicio_tc
                 WHERE id = :id_ser
                 ORDER BY 1 asc
                 limit 1""")
 
-        ##Pendiente: corregir query, debe separar ciudad y paciente, crear if para el menor
         idpac = db.session.execute(query_busqueda_paciente1).mappings().first()
         idcit = db.session.execute(query_busqueda_ciudad, {"id_suc": id_suc}).mappings().first()
         serinf = db.session.execute(query_busqueda_servicio, {"id_ser": id_ser}).mappings().first()
-        
-        # Resguardo por si la consulta devuelve None
+
         cur_city = idcit["city"] if idcit else "01"
         max_num = idpac["max_num"] if idpac else 0
         ser_inf = serinf["ser_inf"] if serinf else "0"
@@ -1693,7 +1725,7 @@ def confirmar_y_guardar_cita():
 
         ################### Menor #############################################
         if str(ser_inf) == "1":
-            query_menr = text(""" SELECT COALESCE(MAX(CAST(SUBSTRING(id, 4, 7) AS INT)), 0) AS id_num 
+            query_menr = text(""" SELECT COALESCE(MAX(CAST(SUBSTRING(id, 4, 7) AS INT)), 0) AS id_num
                 FROM idm_tc.idm_menor_tc """)
             idmen = db.session.execute(query_menr).mappings().first()
             max_men = int(idmen["id_num"]) if idmen else int(0)
@@ -1713,10 +1745,10 @@ def confirmar_y_guardar_cita():
         # ---------------------------------------------------------------------
         query_busqueda_tel = text("""
             WITH tel AS (
-                SELECT SUBSTRING(id, 1, 2) AS id_city, CAST(SUBSTRING(id, 4, 8) AS INT) AS id_num 
+                SELECT SUBSTRING(id, 1, 2) AS id_city, CAST(SUBSTRING(id, 4, 8) AS INT) AS id_num
                 FROM idm_tc.idm_telefono_tc
             )
-            SELECT tel.id_city AS city, COALESCE(MAX(id_num), 0) AS max_num 
+            SELECT tel.id_city AS city, COALESCE(MAX(id_num), 0) AS max_num
             FROM tel
             WHERE tel.id_city = :cur_city
             GROUP BY tel.id_city
@@ -1731,25 +1763,22 @@ def confirmar_y_guardar_cita():
         query_in_tel = text("""
             INSERT INTO idm_tc.idm_telefono_tc
             (id, cla_pai, num_tel, id_pac)
-            VALUES (:id_tel, '52', :num_tel, :id_pac)
+            VALUES (:id_tel, :cla_pai, :num_tel, :id_pac)
         """)
 
-        
         # ---------------------------------------------------------------------
         # 3. GENERAR ID DE EMAIL E INSERTAR
         # ---------------------------------------------------------------------
         query_busqueda_ema = text("""
             WITH ema AS (
-                SELECT SUBSTRING(id, 1, 2) AS id_city, CAST(SUBSTRING(id, 4, 8) AS INT) AS id_num 
+                SELECT SUBSTRING(id, 1, 2) AS id_city, CAST(SUBSTRING(id, 4, 8) AS INT) AS id_num
                 FROM idm_tc.idm_email_tc
             )
-            SELECT ema.id_city AS city, COALESCE(MAX(id_num), 0) AS max_num 
+            SELECT ema.id_city AS city, COALESCE(MAX(id_num), 0) AS max_num
             FROM ema
             WHERE ema.id_city = :cur_city
             GROUP BY ema.id_city
         """)
-
-
 
         idema = db.session.execute(query_busqueda_ema, {"cur_city": cur_city}).mappings().first()
         max_num_ema = idema["max_num"] if idema else 0
@@ -1770,6 +1799,7 @@ def confirmar_y_guardar_cita():
             "pac_ap_pat": paciente.get('apellidoPaterno', ''),
             "pac_ap_mat": paciente.get('apellidoMaterno', ''),
             "pac_edad": int(paciente.get('edad', 0)) if str(paciente.get('edad', '')).isdigit() else 0,
+            "cla_pai": cla_pai,
             "num_tel": paciente.get('celular', ''),
             "id_tel": id_tel,
             "id_ema": id_ema,
@@ -1779,16 +1809,18 @@ def confirmar_y_guardar_cita():
         db.session.execute(query_in_pac, params_paciente)
         db.session.execute(query_in_tel, params_paciente)
         db.session.execute(query_in_ema, params_paciente)
+
         if str(ser_inf) == "1":
             params_menor = {
-            "id_men":id_men,
-            "men_name":paciente.get('nombreMenor',''),
-            "men_age":paciente.get('edadMenor',''),
-            "id_pac":id_pac
+                "id_men": id_men,
+                "men_name": paciente.get('nombreMenor', ''),
+                "men_age": paciente.get('edadMenor', ''),
+                "id_pac": id_pac
             }
             db.session.execute(query_in_men, params_menor)
         else:
             pass
+
         # ---------------------------------------------------------------------
         # 4. CALCULAR ID DE CITA Y REGISTRAR EN TABLAS TR
         # ---------------------------------------------------------------------
@@ -1796,61 +1828,51 @@ def confirmar_y_guardar_cita():
         step1 = db.session.execute(query_max_cita).mappings().first()
         id_cita = (step1["max_id"] if step1 else 0) + 1
 
-        # Tiempos de inicio y fin
         fecha_str = cita.get('fecha')
         hora_str = cita.get('hora')
         cit_ini = datetime.strptime(f"{fecha_str} {hora_str}", "%Y-%m-%d %H:%M")
         cit_fin = cit_ini + timedelta(hours=1)
 
-        #asignar consultorio ###########################################################################
-
-        query_cons = text(""" 
+        # asignar consultorio ###########################################################################
+        query_cons = text("""
             with concit as(
-
-	            select con_id from idm_tr.idm_citas_tr
-		            where cit_ini between :cit_ini and (:cit_fin - interval '1 minute')
-		        	and esp_id = :espc_id
-			
+                select con_id from idm_tr.idm_citas_tr
+                    where cit_ini between :cit_ini and (:cit_fin - interval '1 minute')
+                    and esp_id = :espc_id
             ),
             serinf as (
-
-            	select ser_inf from idm_tc.idm_servicio_tc
-            		where id = :ser_id
-            		order by 1 asc
-        		limit 1
+                select ser_inf from idm_tc.idm_servicio_tc
+                    where id = :ser_id
+                    order by 1 asc
+                    limit 1
             )
             select id from idm_tc.idm_consultorio_tc
-            	where id not in (select con_id from concit)
-                	and id_suc = :id_suc
-                	AND (
-                  (SELECT ser_inf FROM serinf) IS NOT TRUE  -- Si NO es true (es false o null), no se aplica el filtro
-                  OR 
-                  (con_inf = TRUE)                          -- Si SÍ es true, se obliga a que con_inf sea true
-                   )
-            	order by 1 asc
-            	limit 1
-        
-                """)
+                where id not in (select con_id from concit)
+                    and id_suc = :id_suc
+                    AND (
+                      (SELECT ser_inf FROM serinf) IS NOT TRUE
+                      OR
+                      (con_inf = TRUE)
+                    )
+                order by 1 asc
+                limit 1
+        """)
 
-        params_con= {
-            "cit_ini":cit_ini,
-            "cit_fin":cit_fin,
-            "espc_id":cita.get('especialista_id', '1'),
-            "id_suc":id_suc,
-            "ser_id":cita.get('servicio_id','1')
-
+        params_con = {
+            "cit_ini": cit_ini,
+            "cit_fin": cit_fin,
+            "espc_id": cita.get('especialista_id', '1'),
+            "id_suc": id_suc,
+            "ser_id": cita.get('servicio_id', '1')
         }
-        consult=db.session.execute(query_cons, params_con).mappings().first()
-        #con_id = "INT0000101"
-        con_id=str(consult["id"] if consult else "INT0000101")
-        
-        ########################## No olvides agreagar lo del cambio de clave de paciente ##################################
+        consult = db.session.execute(query_cons, params_con).mappings().first()
+        con_id = str(consult["id"] if consult else "INT0000101")
 
         # Cita Principal
         query_cita = text("""
-            INSERT INTO idm_tr.idm_citas_tr 
+            INSERT INTO idm_tr.idm_citas_tr
             (id, esp_id, pac_id, con_id, cit_est, cit_ini, cit_fin, cit_age, ser_id)
-            VALUES (:id_cita, :esp_id, :pac_id, :con_id, 'Confirmada', :cit_ini, :cit_fin, NOW(),:ser_id)
+            VALUES (:id_cita, :esp_id, :pac_id, :con_id, 'Confirmada', :cit_ini, :cit_fin, NOW(), :ser_id)
         """)
 
         params_cita = {
@@ -1860,8 +1882,7 @@ def confirmar_y_guardar_cita():
             "con_id": con_id,
             "cit_ini": cit_ini,
             "cit_fin": cit_fin,
-            "ser_id": cita.get('servicio_id','1')
-
+            "ser_id": cita.get('servicio_id', '1')
         }
         db.session.execute(query_cita, params_cita)
 
@@ -1879,46 +1900,36 @@ def confirmar_y_guardar_cita():
             "ip_orig": firma.get('ip_origen', request.remote_addr or '127.0.0.1')
         }
         db.session.execute(query_audit, params_audit)
-        
-        #Agregar datos de facturacion en caso de requerirse.
 
-        req_fact = facturacion.get('requiere_factura',)
+        # Agregar datos de facturacion en caso de requerirse.
+        req_fact = facturacion.get('requiere_factura')
 
         if req_fact:
             datos_fiscales = facturacion.get('datos_fiscales') or {}
 
             query_facturacion = text("""
-                 INSERT INTO idm_tr.idm_facturacion_tr
+                INSERT INTO idm_tr.idm_facturacion_tr
                 (txt_rfc, txt_raz_soc, txt_cp, txt_uso_cfdi, txt_reg_fis, txt_ema_fac, num_id_cita)
-                    VALUES(:txt_rfc, :txt_razon_social, :txt_codigo_postal, :txt_uso_cfdi, :txt_regimen_fiscal,:txt_ema_fact, :num_id_cita)""")
-
+                VALUES(:txt_rfc, :txt_razon_social, :txt_codigo_postal, :txt_uso_cfdi, :txt_regimen_fiscal, :txt_ema_fact, :num_id_cita)
+            """)
 
             paramsFacturacion = {
-
-                "txt_rfc":datos_fiscales.get('rfc',''),
-                "txt_razon_social":datos_fiscales.get('razon_social',''),
-                "txt_codigo_postal":datos_fiscales.get('codigo_postal',''),
-                "txt_uso_cfdi":datos_fiscales.get('uso_cfdi',''),
-                "txt_regimen_fiscal":datos_fiscales.get('regimen_fiscal',''),
-                "txt_ema_fact":datos_fiscales.get('email_facturacion',''),
-                "num_id_cita":id_cita
-
+                "txt_rfc": datos_fiscales.get('rfc', ''),
+                "txt_razon_social": datos_fiscales.get('razon_social', ''),
+                "txt_codigo_postal": datos_fiscales.get('codigo_postal', ''),
+                "txt_uso_cfdi": datos_fiscales.get('uso_cfdi', ''),
+                "txt_regimen_fiscal": datos_fiscales.get('regimen_fiscal', ''),
+                "txt_ema_fact": datos_fiscales.get('email_facturacion', ''),
+                "num_id_cita": id_cita
             }
-            db.session.execute(query_facturacion,paramsFacturacion)
+            db.session.execute(query_facturacion, paramsFacturacion)
 
         # Confirmar la transacción completa
         db.session.commit()
 
-#        return jsonify({
-#            "exito": True,
-#            "mensaje": "Cita registrada correctamente en el sistema.",
-#            "cita_id": id_cita
-#        }), 201
-
     except Exception as e:
         db.session.rollback()
         return jsonify({"error": f"Error al registrar la cita en BD: {str(e)}"}), 500
-
 
     try:
         print("El mensaje empieza a enviarse")
@@ -1928,6 +1939,7 @@ def confirmar_y_guardar_cita():
         ,concat(ipt.pac_name , ' ', ipt.pac_ap_pat ) as name_pac
         ,ipt.pac_edad
         ,itt.num_tel
+        ,coalesce(itt.cla_pai, 52) as cla_pai
         ,coalesce(imt.men_name,'NULL') as men_name
         ,imt.men_edad
         ,cast(cit.cit_ini as time) as hora
@@ -1950,11 +1962,11 @@ def confirmar_y_guardar_cita():
                 inner join idm_tc.idm_telefono_tc itt on itt.id_pac = ipt.id
                 left join idm_tr.idm_facturacion_tr ift on ift.num_id_cita = cit.id
                 where
-		    cit.id = :id_cita; """)
+            cit.id = :id_cita; """)
 
         print("ejecutando consulta")
-        dat_mens=db.session.execute(query_mensaje, {"id_cita":id_cita}).mappings().first()
-        
+        dat_mens = db.session.execute(query_mensaje, {"id_cita": id_cita}).mappings().first()
+
         print("Consulta exitosa")
         suc_name = dat_mens["suc_name"]
         con_num = dat_mens["con_num"]
@@ -1963,6 +1975,7 @@ def confirmar_y_guardar_cita():
         name_pac = dat_mens["name_pac"]
         pac_edad = dat_mens["pac_edad"]
         num_tel = dat_mens["num_tel"]
+        cla_pai_mens = dat_mens["cla_pai"] if dat_mens["cla_pai"] is not None else cla_pai
         men_name = dat_mens["men_name"]
         men_edad = dat_mens["men_edad"]
         hora = dat_mens["hora"]
@@ -1976,14 +1989,12 @@ def confirmar_y_guardar_cita():
         num_id_cita = dat_mens["num_id_cita"]
         txt_rfc = dat_mens["txt_rfc"]
 
-
         objeto_fecha = datetime.strptime(str(dia), "%Y-%m-%d")
         dia = objeto_fecha.strftime("%d/%b/%Y").lower()
 
         print("consulta completa")
 
-        texto_notificacion=""
-
+        texto_notificacion = ""
         link = ""
 
         if suc_name == "San Vicente":
@@ -1994,7 +2005,7 @@ def confirmar_y_guardar_cita():
             pass
 
         if men_name != "NULL":
-            texto_notificacion =f"""🚨 *Nueva Cita Registrada*
+            texto_notificacion = f"""🚨 *Nueva Cita Registrada*
 
                Se ha confirmado una nueva cita en el sistema:
 
@@ -2032,10 +2043,9 @@ def confirmar_y_guardar_cita():
                 *Regimen Fiscal:*{txt_reg_fis}
                 *Email:*{txt_ema_fac}
                 *Cita:*{num_id_cita}
-                
 
                 Este es un aviso automático enviado por el sistema."""
-            
+
         else:
             texto_notificacion = f"""🚨 *Nueva Cita Registrada*
 
@@ -2052,9 +2062,8 @@ def confirmar_y_guardar_cita():
 
                 Este es un aviso automático enviado por el sistema."""
 
+        texto_paciente = f"""Gracias {name_pac} por agendar con IDEALMENTE 🧠, para confirmar tu cita envía tu comprobante de pago a través de esta conversación por favor.
 
-        texto_paciente =f"""Gracias {name_pac} por agendar con IDEALMENTE 🧠, para confirmar tu cita envía tu comprobante de pago a través de esta conversación por favor.
-               
                Información de la cita:
 
                 🏢 *Sucursal:* {suc_name}
@@ -2068,11 +2077,16 @@ def confirmar_y_guardar_cita():
 
                 Este es un aviso automático enviado por el sistema."""
 
-
         # --- 3. Disparar el envío por WhatsApp de forma asíncrona ---
         print("Listo para enviar")
-        print("numero:",num_tel)
-        enviar_whatsapp_en_segundo_plan(NUMERO_DESTINO, texto_notificacion,num_tel,texto_paciente)
+        print("numero:", num_tel, "clave pais:", cla_pai_mens)
+        enviar_whatsapp_en_segundo_plan(
+            NUMERO_DESTINO,
+            cla_pai_mens,
+            texto_notificacion,
+            num_tel,
+            texto_paciente
+        )
 
         # --- 4. Responder al cliente de inmediato ---
         print("mensaje entregado correctamente")
@@ -2081,7 +2095,7 @@ def confirmar_y_guardar_cita():
             "message": "Cita guardada y notificación en proceso.",
             "cita_id": id_cita
         }), 201
-    
+
     except Exception as e:
         print("error: No se pudo enviar el mensaje.", {str(e)})
         logger.info("error: No se pudo enviar el mensaje. {str(e)}")

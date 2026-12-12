@@ -88,7 +88,7 @@ def _resolver_binario_docker() -> str:
             return candidato
     return "/usr/bin/docker"
 
-def enviar_whatsapp_en_segundo_plan(telefono, mensaje, pac_phone, pac_mens):
+def enviar_whatsapp_en_segundo_plan(telefono,cla_pai, mensaje, pac_phone, pac_mens):
     def tarea():
         try:
             print("preparando url")
@@ -116,7 +116,7 @@ def enviar_whatsapp_en_segundo_plan(telefono, mensaje, pac_phone, pac_mens):
 
             tm.sleep(5)
 
-            phone = "52"+pac_phone
+            phone = str(cla_pai)+pac_phone
             print("Numero:",phone)
             payload = {
                 "number": phone,
@@ -3036,6 +3036,18 @@ def backoffice_citas_catalogos():
             """)
         ).mappings().all()
 
+        paises = db.session.execute(
+            text("""
+                SELECT id3, id2, c_name, off_name, cla_pai
+                FROM idm_tc.idm_country_tc
+                WHERE cla_pai IS NOT NULL AND c_name IS NOT NULL
+                ORDER BY
+                    CASE WHEN cla_pai = 52 OR UPPER(id3) = 'MEX' THEN 0 ELSE 1 END,
+                    c_name ASC,
+                    cla_pai ASC
+            """)
+        ).mappings().all()
+
         return jsonify({
             "sucursales": [dict(r) for r in sucursales],
             "especialidades": [dict(r) for r in especialidades],
@@ -3064,6 +3076,13 @@ def backoffice_citas_catalogos():
                     "tar_mon": float(r["tar_mon"]) if r["tar_mon"] is not None else 0.0,
                 }
                 for r in tarifas
+            ],
+            "paises": [
+                {
+                    **dict(r),
+                    "cla_pai": int(r["cla_pai"]),
+                }
+                for r in paises
             ],
         }), 200
     except Exception as e:
@@ -3156,7 +3175,11 @@ def backoffice_create_cita():
     pac_edad = data.get("pac_edad")
 
     whatsapp = (data.get("whatsapp") or "").strip()
-    cla_pai = int(data.get("cla_pai") or 52)
+    raw_cla_pai = data.get("cla_pai")
+    try:
+        cla_pai = int(raw_cla_pai) if raw_cla_pai not in (None, "") else 52
+    except (ValueError, TypeError):
+        cla_pai = 52
     email = (data.get("email") or "").strip()
 
     cit_ini = (data.get("cit_ini") or "").strip()
@@ -3340,6 +3363,7 @@ def backoffice_create_cita():
                 "pago_id": pago_id,
                 "tar_id": tar_id,
                 "len_id": len_id,
+                "cla_pai": cla_pai,
                 "pag_channel": pag_channel,
                 "fuera_de_horario": fuera_de_horario,
             },
@@ -3377,7 +3401,7 @@ def backoffice_create_cita():
                 inner join idm_tc.idm_telefono_tc itt on itt.id_pac = ipt.id
                 left join idm_tr.idm_facturacion_tr ift on ift.num_id_cita = cit.id
                 where
-		    cit.id = :id_cita; """)
+            cit.id = :id_cita; """)
 
         print("ejecutando consulta")
         dat_mens=db.session.execute(query_mensaje, {"id_cita":cita_id}).mappings().first()
@@ -3499,8 +3523,8 @@ def backoffice_create_cita():
 
         # --- 3. Disparar el envío por WhatsApp de forma asíncrona ---
         print("Listo para enviar")
-        print("numero:",num_tel)
-        enviar_whatsapp_en_segundo_plan(NUMERO_DESTINO, texto_notificacion,num_tel,texto_paciente)
+        print("numero:",cla_pai,num_tel)
+        enviar_whatsapp_en_segundo_plan(NUMERO_DESTINO, cla_pai,texto_notificacion,num_tel,texto_paciente)
 
         # --- 4. Responder al cliente de inmediato ---
         print("mensaje entregado correctamente")
